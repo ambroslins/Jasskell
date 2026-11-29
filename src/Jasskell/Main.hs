@@ -6,7 +6,7 @@ import Control.Concurrent.Async qualified as Async
 import Control.Exception (SomeAsyncException (..), fromException, handle, throwIO)
 import Control.Monad (forever)
 import Data.Bits qualified as Bits
-import Env (auto, def, var)
+import Env (auto, def, str, var)
 import Env qualified as Envparse
 import Hasql.Pipeline qualified
 import Jasskell.Clock (MonotonicClock, SystemClock)
@@ -33,11 +33,11 @@ configParser =
     <*> parseServerConfig
   where
     parseDatabaseConfig = do
-      host <- var auto "DATABASE_HOST" (def "localhost")
+      host <- var str "DATABASE_HOST" (def "localhost")
       port <- var auto "DATABASE_PORT" (def 5432)
-      user <- var auto "DATABASE_USER" (def "postgres")
-      password <- var auto "DATABASE_PASSWORD" (def "postgres")
-      name <- var auto "DATABASE_NAME" (def "jasskell")
+      user <- var str "DATABASE_USER" (def "postgres")
+      password <- var str "DATABASE_PASSWORD" (def "postgres")
+      name <- var str "DATABASE_NAME" (def "jasskell")
       poolSize <- var auto "DATABASE_POOL_SIZE" (def 3)
       pure $ DB.Config {host, port, user, password, name, poolSize}
     parseServerConfig = do
@@ -48,7 +48,7 @@ configParser =
       slots <- var auto "LIMITER_SLOTS" (def $ 1 `Bits.shiftL` 20)
       rate <- var auto "LIMITER_RATE" (def 1.0)
       burst <- var auto "LIMITER_BURST" (def 50)
-      header <- var auto "LIMITER_HEADER" (def "X-Forwarded-For")
+      header <- var str "LIMITER_HEADER" (def "X-Forwarded-For")
       pure $ Server.LimiterConfig {slots, rate, burst, header}
     parseWebsocketConfig = do
       rate <- var auto "WEBSOCKET_RATE" (def 0.5)
