@@ -6,7 +6,8 @@ import Control.Concurrent.Async qualified as Async
 import Control.Exception (SomeAsyncException (..), fromException, handle, throwIO)
 import Control.Monad (forever)
 import Data.Bits qualified as Bits
-import Env (auto, def, str, var)
+import Data.Function ((&))
+import Env (auto, def, str, switch, var)
 import Env qualified as Envparse
 import Hasql.Pipeline qualified
 import Jasskell.Clock (MonotonicClock, SystemClock)
@@ -17,20 +18,23 @@ import Jasskell.Game qualified as Game
 import Jasskell.Logger (Level (..), Logger, withStderrLogger, (=:))
 import Jasskell.Player qualified as Player
 import Jasskell.Server qualified as Server
+import Network.Socket (mkSocket)
 import Network.Wai.Handler.Warp qualified as Warp
 
 data Config = Config
   { port :: Int,
     database :: DB.Config,
-    server :: Server.Config
+    server :: Server.Config,
+    listenSocket :: Bool
   }
 
 configParser :: Envparse.Parser Envparse.Error Config
-configParser =
-  Config
-    <$> var auto "PORT" (def 8080)
-    <*> parseDatabaseConfig
-    <*> parseServerConfig
+configParser = do
+  port <- var auto "PORT" (def 8080)
+  database <- parseDatabaseConfig
+  server <- parseServerConfig
+  listenSocket <- switch "LISTEN_FDS" mempty
+  pure $ Config {port, database, server, listenSocket}
   where
     parseDatabaseConfig = do
       host <- var str "DATABASE_HOST" (def "localhost")
@@ -57,16 +61,33 @@ configParser =
 
 main :: IO ()
 main = do
-  config <- Envparse.parse (Envparse.header "jasskell 0.1.0") configParser
   let monotonicClock = Clock.monotonic
       systemClock = Clock.system
-  withStderrLogger systemClock Debug $ \logger ->
+  start <- Clock.getMonotonicTime monotonicClock
+  config <- Envparse.parse (Envparse.header "jasskell 0.1.0") configParser
+  withStderrLogger systemClock Debug $ \logger -> do
+    let beforeMainLoop = do
+          ready <- Clock.getMonotonicTime monotonicClock
+          logger.info
+            "server is ready"
+            [ "duration" =: Clock.elapsed start ready,
+              if config.listenSocket then "socket" =: True else "port" =: config.port
+            ]
+        warpSettings =
+          Warp.defaultSettings
+            & Warp.setPort config.port
+            & Warp.setBeforeMainLoop beforeMainLoop
+
     DB.withPool config.database $ \db -> do
       runMigrations monotonicClock logger db
       Game.withManager monotonicClock $ \mangager ->
         Async.race_ (cleaner logger monotonicClock systemClock db) $ do
           application <- Server.application logger monotonicClock db config.server mangager
-          Warp.run config.port application
+          if config.listenSocket
+            then do
+              socket <- mkSocket 3
+              Warp.runSettingsSocket warpSettings socket application
+            else Warp.runSettings warpSettings application
 
 cleaner :: Logger -> MonotonicClock -> SystemClock -> DB.Pool -> IO ()
 cleaner logger monotonicClock systemClock db = forever $ handle handler $ do

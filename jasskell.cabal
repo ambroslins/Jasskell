@@ -120,6 +120,7 @@ library
     hasql-transaction,
     http-types,
     lucid2,
+    network,
     pqi-ffi,
     primitive,
     profunctors,
