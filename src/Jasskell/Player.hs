@@ -124,7 +124,7 @@ makeSessionCookie session =
             Base64.encode session.secret
           ],
       setCookieHttpOnly = True,
-      setCookieSecure = False, -- TODO: fix for debugging
+      setCookieSecure = True,
       setCookieSameSite = Just sameSiteStrict,
       setCookiePath = Just "/"
     }
