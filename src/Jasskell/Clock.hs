@@ -20,6 +20,7 @@ module Jasskell.Clock
     addMonotonic,
     elapsed,
     scale,
+    scaleF,
     nanoseconds,
     microseconds,
     milliseconds,
@@ -129,6 +130,9 @@ instance ToJSON Duration where
 
 scale :: Duration -> Int -> Duration
 scale (Duration d) n = Duration (d * fromIntegral n)
+
+scaleF :: Duration -> Double -> Duration
+scaleF (Duration d) f = Duration (round $ fromIntegral d * f)
 
 nanosecondsInSecond :: (Num a) => a
 nanosecondsInSecond = 1_000_000_000

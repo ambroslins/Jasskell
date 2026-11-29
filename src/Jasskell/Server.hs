@@ -1,13 +1,19 @@
 {-# LANGUAGE ViewPatterns #-}
 
-module Jasskell.Server (Config (..), application) where
+module Jasskell.Server
+  ( Config (..),
+    LimiterConfig (..),
+    WebSocketConfig (..),
+    application,
+  )
+where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.Async qualified as Async
 import Control.Concurrent.STM (STM)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception (Exception (toException), catch, fromException)
-import Control.Monad (forever, when, (<=<))
+import Control.Monad (when, (<=<))
 import Data.Aeson (eitherDecode, (.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
@@ -49,22 +55,38 @@ import System.Random qualified as Random
 import Web.Cookie (SetCookie, parseCookies, renderSetCookieBS)
 
 data Config = Config
-  { limiter :: Limiter.Config,
-    limiterHeader :: ByteString
+  { limiter :: LimiterConfig,
+    websocket :: WebSocketConfig
   }
+  deriving (Show)
+
+data LimiterConfig = LimiterConfig
+  { slots :: Int,
+    rate :: Double,
+    burst :: Int,
+    header :: ByteString
+  }
+  deriving (Show)
+
+data WebSocketConfig = WebSocketConfig
+  { rate :: Double,
+    burst :: Int
+  }
+  deriving (Show)
 
 application :: Logger -> MonotonicClock -> DB.Pool -> Config -> Manager -> IO Wai.Application
 application logger clock db config manager = do
-  limiter <- Limiter.newLimiter clock config.limiter
+  let limit = Limiter.makeLimit config.limiter.rate config.limiter.burst
+  limiter <- Limiter.newLimiter clock config.limiter.slots limit
   pure
-    $ rateLimiter config.limiterHeader limiter
-      . websocketsOr WS.defaultConnectionOptions (websocketApp logger clock db manager)
+    $ rateLimiter config.limiter.header limiter
+      . websocketsOr WS.defaultConnectionOptions (websocketApp logger clock db config.websocket manager)
       . requestLogger clock logger
       . Static.handlers
     $ routes logger db
 
-websocketApp :: Logger -> MonotonicClock -> DB.Pool -> Manager -> WS.ServerApp
-websocketApp logger clock db tm pending = handling handleReject $ \reject -> do
+websocketApp :: Logger -> MonotonicClock -> DB.Pool -> WebSocketConfig -> Manager -> WS.ServerApp
+websocketApp logger clock db config tm pending = handling handleReject $ \reject -> do
   let request = WS.pendingRequest pending
   gameId <- case parseGameId (WS.requestPath request) of
     Nothing -> throw reject $ WS.defaultRejectRequest {WS.rejectCode = 404}
@@ -83,9 +105,10 @@ websocketApp logger clock db tm pending = handling handleReject $ \reject -> do
       connection <- WS.acceptRequest pending
       let l = Logger.withContext logger ["game_id" =: gameId, "player_id" =: player.id]
       l.debug "websocket connection accepted" []
-      runWebSocketConnection l clock connection sendAction receiveMsg
+      runWebSocketConnection l clock limit connection sendAction receiveMsg
   maybe (throw reject $ WS.defaultRejectRequest {WS.rejectCode = 404}) pure result
   where
+    limit = Limiter.makeLimit config.rate config.burst
     handleReject rr = do
       logger.info "reject websocket request" ["code" =: WS.rejectCode rr]
       WS.rejectRequestWith pending rr
@@ -96,6 +119,9 @@ websocketApp logger clock db tm pending = handling handleReject $ \reject -> do
       cookies <- lookup HTTP.hCookie headers
       lookup Player.sessionCookieName $ parseCookies cookies
 
+data RateLimitExceeded = RateLimitExceeded
+  deriving (Eq, Show)
+
 pingInterval, pongTimeout, closeTimeout :: Duration
 pingInterval = Clock.seconds 20
 pongTimeout = Clock.seconds 60
@@ -105,27 +131,35 @@ runWebSocketConnection ::
   (KnownNat n) =>
   Logger ->
   MonotonicClock ->
+  Limiter.Limit ->
   WS.Connection ->
   (Action n -> STM ()) ->
   STM (Message n) ->
   IO ()
-runWebSocketConnection logger clock connection sendAction receiveMsg = do
-  lastPong <- Clock.getMonotonicTime clock >>= STM.newTVarIO
+runWebSocketConnection logger clock limit connection sendAction receiveMsg = do
+  start <- Clock.getMonotonicTime clock
+  lastPong <- STM.newTVarIO start
   let options = WS.connectionOptions connection
       onPong = do
         now <- Clock.getMonotonicTime clock
         STM.atomically $ STM.writeTVar lastPong now
         WS.connectionOnPong options
       conn = connection {WS.connectionOptions = options {WS.connectionOnPong = onPong}}
-  Async.withAsync (receiver conn) (sender conn lastPong)
+      receiverTat = Limiter.initTat limit 0.5 start
+  Async.withAsync (receiver conn receiverTat) (sender conn lastPong)
     `catch` \(ce :: WS.ConnectionException) ->
       logWebSocketConnectionException "sender" (toException ce)
   where
-    receiver conn = forever $ do
+    receiver conn = fix $ \loop tat -> do
       msg <- WS.receiveData @LazyByteString conn
-      case eitherDecode msg of
-        Left err -> logger.warning "decode websocket message" ["error" =: err]
-        Right action -> STM.atomically $ sendAction action
+      now <- Clock.getMonotonicTime clock
+      case Limiter.nextTat limit 1 now tat of
+        Nothing -> loop tat -- ignore messages from clients that exceed the rate limit
+        Just newTat -> do
+          case eitherDecode msg of
+            Left err -> logger.warning "decode websocket message" ["error" =: err]
+            Right action -> STM.atomically $ sendAction action
+          loop newTat
     sender conn lastPong receiverThread = fix $ \loop -> do
       result <- STM.atomically $ Left <$> Async.waitCatchSTM receiverThread <|> Right <$> receiveMsg
       case result of

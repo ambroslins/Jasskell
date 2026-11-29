@@ -14,7 +14,6 @@ import Jasskell.Clock qualified as Clock
 import Jasskell.Database qualified as DB
 import Jasskell.Database.Migration (runMigrations)
 import Jasskell.Game qualified as Game
-import Jasskell.Limiter qualified as Limiter
 import Jasskell.Logger (Level (..), Logger, withStderrLogger, (=:))
 import Jasskell.Player qualified as Player
 import Jasskell.Server qualified as Server
@@ -43,13 +42,18 @@ configParser =
       pure $ DB.Config {host, port, user, password, name, poolSize}
     parseServerConfig = do
       limiter <- parseLimiterConfig
-      limiterHeader <- var auto "LIMITER_HEADER" (def "X-Forwareded-For")
-      pure $ Server.Config {limiter, limiterHeader}
+      websocket <- parseWebsocketConfig
+      pure $ Server.Config {limiter, websocket}
     parseLimiterConfig = do
-      slots <- var auto "LIMITER_SLOTS" (def $ 1 `Bits.shiftL` 17)
+      slots <- var auto "LIMITER_SLOTS" (def $ 1 `Bits.shiftL` 20)
       rate <- var auto "LIMITER_RATE" (def 1.0)
       burst <- var auto "LIMITER_BURST" (def 50)
-      pure $ Limiter.Config {slots, rate, burst}
+      header <- var auto "LIMITER_HEADER" (def "X-Forwarded-For")
+      pure $ Server.LimiterConfig {slots, rate, burst, header}
+    parseWebsocketConfig = do
+      rate <- var auto "WEBSOCKET_RATE" (def 0.5)
+      burst <- var auto "WEBSOCKET_BURST" (def 10)
+      pure $ Server.WebSocketConfig {rate, burst}
 
 main :: IO ()
 main = do
